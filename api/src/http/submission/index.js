@@ -1,4 +1,5 @@
-import { ODP_API, ORCID_BASE_URL, ORCID_API_KEY } from '../../config/index.js'
+import { Readable } from 'stream'
+import { ODP_API } from '../../config/index.js'
 import authenticateWithOdp from '../../lib/authenticate-with-odp.js'
 import { ObjectId } from 'mongodb'
 
@@ -302,27 +303,165 @@ export async function setDatasetUrl(ctx) {
 }
 
 /**
- * Helper to read raw request stream into a Buffer
+ * Initialize chunked upload session for a dataset file
  */
-function getRawBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    req.on('data', chunk => chunks.push(chunk))
-    req.on('end', () => resolve(Buffer.concat(chunks)))
-    req.on('error', err => reject(err))
-  })
+export async function initChunkedUpload(ctx) {
+  const { id } = ctx.params
+  const { accessToken } = await getAuthToken(ctx)
+  const { fileName, fileSize, chunkSize, totalChunks } = ctx.request.body || {}
+
+  try {
+    console.log(
+      `Initializing chunked upload for submission ${id}: file=${fileName}, size=${fileSize}, chunks=${totalChunks}`
+    )
+
+    const res = await fetch(`${ODP_API}/submission/${id}/upload/init`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        fileName,
+        fileSize,
+        chunkSize,
+        totalChunks,
+      }),
+    })
+
+    const parsedBody = await parseResponse(res)
+
+    if (!res.ok) {
+      console.error(`ODP API init chunked upload error (${res.status}):`, parsedBody)
+      ctx.status = res.status
+      ctx.body =
+        typeof parsedBody === 'object' && parsedBody !== null && parsedBody.error
+          ? parsedBody
+          : { error: typeof parsedBody === 'string' ? parsedBody : `Init upload failed with status ${res.status}` }
+      return
+    }
+
+    ctx.status = res.status
+    ctx.body = parsedBody
+  } catch (error) {
+    console.error(`Error initializing chunked upload for submission ${id}:`, error)
+    ctx.status = 500
+    ctx.body = { error: error.message }
+  }
 }
 
 /**
- * Upload dataset file for submission
+ * Upload a single chunk of a dataset file (streamed directly to ODP API)
+ */
+export async function uploadChunk(ctx) {
+  const { id } = ctx.params
+  const { accessToken } = await getAuthToken(ctx)
+
+  try {
+    const uploadId = ctx.headers['x-upload-id']
+    const chunkIndex = ctx.headers['x-chunk-index']
+    const totalChunks = ctx.headers['x-total-chunks']
+    const chunkOffset = ctx.headers['x-chunk-offset']
+    const fileName = ctx.headers['x-file-name']
+    const contentLength = ctx.headers['content-length']
+
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+    }
+    if (uploadId) headers['x-upload-id'] = uploadId
+    if (chunkIndex !== undefined) headers['x-chunk-index'] = String(chunkIndex)
+    if (totalChunks !== undefined) headers['x-total-chunks'] = String(totalChunks)
+    if (chunkOffset !== undefined) headers['x-chunk-offset'] = String(chunkOffset)
+    if (fileName) headers['x-file-name'] = fileName
+    if (contentLength) headers['content-length'] = String(contentLength)
+    if (ctx.headers['content-type']) headers['content-type'] = ctx.headers['content-type']
+
+    const res = await fetch(`${ODP_API}/submission/${id}/upload/chunk`, {
+      method: 'PUT',
+      headers,
+      body: Readable.toWeb(ctx.req),
+      duplex: 'half',
+    })
+
+    const parsedBody = await parseResponse(res)
+
+    if (!res.ok) {
+      console.error(`ODP API chunk upload error (${res.status}) for chunk ${chunkIndex}:`, parsedBody)
+      ctx.status = res.status
+      ctx.body =
+        typeof parsedBody === 'object' && parsedBody !== null && parsedBody.error
+          ? parsedBody
+          : { error: typeof parsedBody === 'string' ? parsedBody : `Chunk upload failed with status ${res.status}` }
+      return
+    }
+
+    ctx.status = res.status
+    ctx.body = parsedBody || { success: true, chunkIndex }
+  } catch (error) {
+    console.error(`Error uploading chunk for submission ${id}:`, error)
+    ctx.status = 500
+    ctx.body = { error: error.message }
+  }
+}
+
+/**
+ * Finalize and complete chunked upload for a dataset file
+ */
+export async function completeChunkedUpload(ctx) {
+  const { id } = ctx.params
+  const { accessToken } = await getAuthToken(ctx)
+  const { uploadId, fileName, fileSize, totalChunks } = ctx.request.body || {}
+
+  try {
+    console.log(
+      `Finalizing chunked upload for submission ${id}: uploadId=${uploadId}, file=${fileName}, size=${fileSize}`
+    )
+
+    const res = await fetch(`${ODP_API}/submission/${id}/upload/complete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        uploadId,
+        fileName,
+        fileSize,
+        totalChunks,
+      }),
+    })
+
+    const parsedBody = await parseResponse(res)
+
+    if (!res.ok) {
+      console.error(`ODP API complete chunked upload error (${res.status}):`, parsedBody)
+      ctx.status = res.status
+      ctx.body =
+        typeof parsedBody === 'object' && parsedBody !== null && parsedBody.error
+          ? parsedBody
+          : { error: typeof parsedBody === 'string' ? parsedBody : `Complete upload failed with status ${res.status}` }
+      return
+    }
+
+    ctx.status = res.status
+    ctx.body = parsedBody || { success: true }
+  } catch (error) {
+    console.error(`Error completing chunked upload for submission ${id}:`, error)
+    ctx.status = 500
+    ctx.body = { error: error.message }
+  }
+}
+
+/**
+ * Upload dataset file for submission (streamed fallback)
  */
 export async function uploadDataset(ctx) {
   const { id } = ctx.params
   const { accessToken } = await getAuthToken(ctx)
 
   try {
-    const rawBuffer = await getRawBody(ctx.req)
-    console.log(`Uploading dataset file for submission ${id}, payload size: ${rawBuffer.length} bytes`)
+    const contentLength = ctx.headers['content-length']
+    console.log(`Streaming dataset file upload for submission ${id}${contentLength ? `, content-length: ${contentLength}` : ''}`)
 
     const headers = {
       Authorization: `Bearer ${accessToken}`,
@@ -330,14 +469,15 @@ export async function uploadDataset(ctx) {
     if (ctx.headers['content-type']) {
       headers['content-type'] = ctx.headers['content-type']
     }
-    if (rawBuffer.length > 0) {
-      headers['content-length'] = String(rawBuffer.length)
+    if (contentLength) {
+      headers['content-length'] = String(contentLength)
     }
 
     const res = await fetch(`${ODP_API}/submission/${id}/upload`, {
       method: 'PUT',
       headers,
-      body: rawBuffer,
+      body: Readable.toWeb(ctx.req),
+      duplex: 'half',
     })
 
     console.log(`ODP API upload response for submission ${id}: status ${res.status}`)
