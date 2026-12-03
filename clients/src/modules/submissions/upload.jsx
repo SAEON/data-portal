@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
   Box,
   Typography,
@@ -8,6 +8,7 @@ import {
   Divider,
   Alert,
   CircularProgress,
+  LinearProgress,
   Stack,
   Link as MuiLink,
 } from '@mui/material'
@@ -17,6 +18,7 @@ import {
   Upload as UploadIcon,
   Link as LinkIcon,
   ChevronLeft as BackIcon,
+  Cancel as CancelIcon,
 } from '../../components/icons'
 
 export default () => {
@@ -27,6 +29,9 @@ export default () => {
   const [selectedFile, setSelectedFile] = useState(null)
   const [datasetUrl, setDatasetUrl] = useState('')
   const [uploadingFile, setUploadingFile] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(0)
+  const [uploadStatus, setUploadStatus] = useState('')
+  const abortControllerRef = useRef(null)
   const [savingUrl, setSavingUrl] = useState(false)
   const [error, setError] = useState(null)
   const [success, setSuccess] = useState(null)
@@ -50,10 +55,26 @@ export default () => {
   const handleFileChange = e => {
     if (e.target.files && e.target.files[0]) {
       setSelectedFile(e.target.files[0])
+      setUploadProgress(0)
+      setUploadStatus('')
+      setError(null)
     }
   }
 
-  const handleFileUpload = e => {
+  const handleCancelUpload = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort()
+      abortControllerRef.current = null
+    }
+    setUploadingFile(false)
+    setUploadProgress(0)
+    setUploadStatus('')
+    setError('Upload cancelled.')
+  }
+
+  const CHUNK_SIZE = 20 * 1024 * 1024 // 20 MB chunk size
+
+  const handleFileUpload = async e => {
     e.preventDefault()
     if (!selectedFile) {
       setError('Please select a file to upload.')
@@ -63,41 +84,167 @@ export default () => {
     setUploadingFile(true)
     setError(null)
     setSuccess(null)
+    setUploadProgress(0)
+    setUploadStatus('Initializing upload session...')
 
-    const formData = new FormData()
-    formData.append('file', selectedFile)
+    const abortController = new AbortController()
+    abortControllerRef.current = abortController
 
-    fetch(`${PUBLIC_HTTP_ADDRESS}/submissions/${id}/upload`, {
-      method: 'PUT',
-      body: formData,
-      credentials: 'include',
-    })
-      .then(async res => {
-        const text = await res.text()
-        let data = null
-        if (text && text.trim()) {
+    const totalChunks = Math.max(1, Math.ceil(selectedFile.size / CHUNK_SIZE))
+    const startTime = Date.now()
+
+    try {
+      // Step 1: Initialize chunked upload session
+      const initRes = await fetch(`${PUBLIC_HTTP_ADDRESS}/submissions/${id}/upload/init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: selectedFile.name,
+          fileSize: selectedFile.size,
+          chunkSize: CHUNK_SIZE,
+          totalChunks,
+        }),
+        credentials: 'include',
+        signal: abortController.signal,
+      })
+
+      const initData = await initRes.json()
+      if (!initRes.ok || initData.error) {
+        throw new Error(initData.error || `Failed to initialize upload (HTTP ${initRes.status})`)
+      }
+
+      const uploadId = initData.uploadId
+      const directChunkUrl = initData.uploadUrl
+      const directAuthToken = initData.token
+
+      // Step 2: Upload each chunk sequentially with retry
+      for (let i = 0; i < totalChunks; i++) {
+        if (abortController.signal.aborted) {
+          throw new Error('Upload cancelled')
+        }
+
+        const start = i * CHUNK_SIZE
+        const end = Math.min(start + CHUNK_SIZE, selectedFile.size)
+        const chunkBlob = selectedFile.slice(start, end)
+        const chunkNum = i + 1
+
+        let chunkSuccess = false
+        let attempts = 0
+        const maxAttempts = 3
+        let lastErr = null
+
+        while (!chunkSuccess && attempts < maxAttempts) {
+          attempts++
           try {
-            data = JSON.parse(text)
-          } catch {
-            data = { error: text }
+            // Speed and ETA calculation
+            const elapsedSeconds = Math.max(0.5, (Date.now() - startTime) / 1000)
+            const uploadedBytes = start
+            const speedBytesPerSec = uploadedBytes / elapsedSeconds
+            const speedText =
+              speedBytesPerSec > 1024 * 1024
+                ? `${(speedBytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
+                : `${Math.round(speedBytesPerSec / 1024)} KB/s`
+
+            const remainingBytes = selectedFile.size - uploadedBytes
+            const secondsRemaining =
+              speedBytesPerSec > 0 ? Math.round(remainingBytes / speedBytesPerSec) : 0
+            const etaText =
+              secondsRemaining > 60
+                ? `~${Math.ceil(secondsRemaining / 60)} min remaining`
+                : `~${secondsRemaining}s remaining`
+
+            setUploadStatus(
+              `Uploading chunk ${chunkNum} of ${totalChunks} (${Math.round(
+                (i / totalChunks) * 100
+              )}%) • ${speedText} • ${etaText}`
+            )
+
+            let chunkUrl = `${PUBLIC_HTTP_ADDRESS}/submissions/${id}/upload/chunk`
+            const headers = {
+              'Content-Type': 'application/octet-stream',
+              'x-upload-id': uploadId,
+              'x-chunk-index': String(i),
+              'x-total-chunks': String(totalChunks),
+              'x-chunk-offset': String(start),
+              'x-file-name': encodeURIComponent(selectedFile.name),
+            }
+
+            if (directChunkUrl) {
+              chunkUrl = directChunkUrl
+              if (directAuthToken) {
+                headers['Authorization'] = `Bearer ${directAuthToken}`
+              }
+            }
+
+            const chunkRes = await fetch(chunkUrl, {
+              method: 'PUT',
+              headers,
+              body: chunkBlob,
+              credentials: directChunkUrl ? 'omit' : 'include',
+              signal: abortController.signal,
+            })
+
+            if (!chunkRes.ok) {
+              const text = await chunkRes.text()
+              throw new Error(text || `Chunk ${chunkNum} failed with HTTP status ${chunkRes.status}`)
+            }
+
+            chunkSuccess = true
+            const currentProgress = Math.round(((i + 1) / totalChunks) * 100)
+            setUploadProgress(currentProgress)
+          } catch (err) {
+            if (abortController.signal.aborted) {
+              throw err
+            }
+            lastErr = err
+            console.warn(`Retry chunk ${chunkNum} (attempt ${attempts}/${maxAttempts}):`, err.message)
+            if (attempts < maxAttempts) {
+              await new Promise(r => setTimeout(r, 1000 * attempts))
+            }
           }
         }
-        if (!res.ok) {
-          const errMsg =
-            data && data.error ? data.error : `Upload failed with HTTP status ${res.status}`
-          throw new Error(errMsg)
+
+        if (!chunkSuccess) {
+          throw new Error(
+            `Failed to upload chunk ${chunkNum} after ${maxAttempts} attempts: ${lastErr?.message}`
+          )
         }
-        if (data && data.error) {
-          throw new Error(data.error)
-        }
-        return data
+      }
+
+      // Step 3: Finalize chunked upload session
+      setUploadStatus('Assembling and finalizing dataset file on server...')
+      const completeRes = await fetch(`${PUBLIC_HTTP_ADDRESS}/submissions/${id}/upload/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uploadId,
+          fileName: selectedFile.name,
+          fileSize: selectedFile.size,
+          totalChunks,
+        }),
+        credentials: 'include',
+        signal: abortController.signal,
       })
-      .then(() => {
-        setSuccess(`Dataset file "${selectedFile.name}" uploaded successfully!`)
-        setTimeout(() => navigate(`/submit/${id}`), 1200)
-      })
-      .catch(err => setError(err.message))
-      .finally(() => setUploadingFile(false))
+
+      const completeData = await completeRes.json()
+      if (!completeRes.ok || completeData.error) {
+        throw new Error(
+          completeData.error || `Failed to finalize upload (HTTP ${completeRes.status})`
+        )
+      }
+
+      setUploadProgress(100)
+      setUploadStatus('Upload complete!')
+      setSuccess(`Dataset file "${selectedFile.name}" uploaded successfully!`)
+      setTimeout(() => navigate(`/submit/${id}`), 1500)
+    } catch (err) {
+      if (err.name !== 'AbortError' && !abortController.signal.aborted) {
+        setError(err.message || 'An error occurred during file upload.')
+      }
+    } finally {
+      setUploadingFile(false)
+      abortControllerRef.current = null
+    }
   }
 
   const handleUrlSubmit = e => {
@@ -252,7 +399,35 @@ export default () => {
                   )}
                 </Box>
 
-                <Box display="flex" justifyContent="flex-end" gap={2}>
+                {uploadingFile && (
+                  <Box sx={{ width: '100%' }}>
+                    <Box display="flex" justifyContent="space-between" alignItems="center" mb={1}>
+                      <Typography variant="body2" color="textSecondary">
+                        {uploadStatus}
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold" color="primary">
+                        {uploadProgress}%
+                      </Typography>
+                    </Box>
+                    <LinearProgress
+                      variant="determinate"
+                      value={uploadProgress}
+                      sx={{ height: 10, borderRadius: 5 }}
+                    />
+                  </Box>
+                )}
+
+                <Box display="flex" justifyContent="flex-end" gap={2} alignItems="center">
+                  {uploadingFile && (
+                    <Button
+                      variant="outlined"
+                      color="error"
+                      onClick={handleCancelUpload}
+                      startIcon={<CancelIcon />}
+                    >
+                      Cancel Upload
+                    </Button>
+                  )}
                   <Button
                     variant="contained"
                     type="submit"
@@ -265,7 +440,7 @@ export default () => {
                       )
                     }
                   >
-                    {uploadingFile ? 'Uploading File...' : 'Upload Dataset File'}
+                    {uploadingFile ? `Uploading (${uploadProgress}%)` : 'Upload Dataset File'}
                   </Button>
                 </Box>
               </Stack>

@@ -204,6 +204,9 @@ api
       .put('/http/submissions/:id', submissionRoutes.updateSubmission)
       .post('/http/submissions/:id/dataset_url', submissionRoutes.setDatasetUrl)
       .put('/http/submissions/:id/upload', submissionRoutes.uploadDataset)
+      .post('/http/submissions/:id/upload/init', submissionRoutes.initChunkedUpload)
+      .put('/http/submissions/:id/upload/chunk', submissionRoutes.uploadChunk)
+      .post('/http/submissions/:id/upload/complete', submissionRoutes.completeChunkedUpload)
       .post('/http/submissions/:id/submit', submissionRoutes.submitForCuration)
       .delete('/http/submissions/:id', submissionRoutes.deleteSubmission)
       .routes()
@@ -214,6 +217,8 @@ api
 
 // Configure HTTP server
 const httpServer = createServer(api.callback())
+httpServer.requestTimeout = 0 // Allow large dataset file transfers without socket timeout
+httpServer.headersTimeout = 65000
 
 // Configure Apollo server
 await configureApolloGQLServer({httpServer, api})
